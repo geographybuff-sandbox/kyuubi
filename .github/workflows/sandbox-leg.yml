@@ -1,0 +1,126 @@
+name: Sandbox one leg
+
+on:
+  workflow_dispatch:
+
+env:
+  MAVEN_ARGS: -Dmaven.javadoc.skip=true -Drat.skip=true -Dscalastyle.skip=true -Dspotless.check.skip -Dorg.slf4j.simpleLogger.defaultLogLevel=warn -Pjdbc-shaded,gen-policy -Pflink-provided,hive-provided,spark-provided
+  KUBERNETES_VERSION: v1.30.0
+  MINIKUBE_VERSION: v1.33.1
+
+
+jobs:
+  default:
+    name: Kyuubi and Spark Test
+    runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      max-parallel: 6
+      matrix:
+        java:
+          - 17
+        python:
+          - '3.9'
+        spark:
+          - '3.5'
+        spark-archive: [""]
+        exclude-tags: [""]
+        comment: ["normal"]
+    env:
+      SPARK_LOCAL_IP: localhost
+    steps:
+      - uses: actions/checkout@v7
+      - name: Free up disk space
+        run: ./.github/scripts/free_disk_space.sh
+      - name: Tune Runner VM
+        uses: ./.github/actions/tune-runner-vm
+      - name: Setup JDK ${{ matrix.java }}
+        uses: actions/setup-java@v6
+        with:
+          distribution: temurin
+          java-version: ${{ matrix.java }}
+          cache: 'maven'
+      - name: Setup Maven
+        uses: ./.github/actions/setup-maven
+      - name: Setup Python
+        uses: actions/setup-python@v7
+        with:
+          python-version: ${{ matrix.python }}
+      - name: Resolve engine archive download URLs
+        id: engine-archives
+        run: ./.github/scripts/resolve-engine-archive-urls.sh spark,hive,flink -Pspark-${{ matrix.spark }} ${{ matrix.spark-archive }}
+      - name: Make /opt writable for engine archives
+        run: sudo chown "$(id -un)" /opt
+      - name: Download Spark
+        uses: ./.github/actions/download-archive
+        with:
+          url: ${{ steps.engine-archives.outputs.spark-url }}
+          untar-dir: /opt
+      - name: Download Hive
+        uses: ./.github/actions/download-archive
+        with:
+          url: ${{ steps.engine-archives.outputs.hive-url }}
+          untar-dir: /opt
+      - name: Download Flink
+        uses: ./.github/actions/download-archive
+        with:
+          url: ${{ steps.engine-archives.outputs.flink-url }}
+          untar-dir: /opt
+      - name: Expose engine homes
+        run: ./.github/scripts/expose-engine-homes.sh spark,hive,flink
+      - name: Build and test Kyuubi and Spark with maven w/o linters
+        run: |
+          if [[ "${{ matrix.java }}" == "8" && "${{ matrix.spark }}" == "3.5" && "${{ matrix.spark-archive }}" == "" ]]; then
+            export MAVEN_ARGS="${MAVEN_ARGS} -Pcodecov -Dmaven.javadoc.skip=false -Dmaven.scaladoc.skip=false"
+          fi
+          TEST_MODULES="dev/kyuubi-codecov"
+          ./build/mvn clean install -pl ${TEST_MODULES} -am \
+          -Pjava-${{ matrix.java }} -Pspark-${{ matrix.spark }} ${{ matrix.spark-archive }} ${{ matrix.exclude-tags }}
+      - name: "Sandbox: files the Codecov CLI would pick (search only, nothing is sent)"
+        if: |
+          matrix.java == 8 &&
+          matrix.spark == '3.5' &&
+          matrix.spark-archive == ''
+        continue-on-error: true
+        run: |
+          python -m venv /tmp/cc && /tmp/cc/bin/pip -q install codecov-cli
+          /tmp/cc/bin/python - <<'PY' | tee finder.txt
+          import pathlib
+          from codecov_cli.services.upload.file_finder import select_file_finder
+          from codecov_cli.helpers.upload_type import ReportType
+          f = select_file_finder(pathlib.Path('.'), None, None, False, ReportType.COVERAGE)
+          for r in sorted(str(x.get_filename() if hasattr(x, 'get_filename') else x) for x in f.find_files()):
+              print(r)
+          PY
+      - name: Code coverage
+        if: |
+          matrix.java == 8 &&
+          matrix.spark == '3.5' &&
+          matrix.spark-archive == ''
+        uses: actions/upload-artifact@v7
+        with:
+          name: coverage-java-${{ matrix.java }}-spark-${{ matrix.spark }}
+          path: |
+            **/target/codecov/jacoco.xml
+            **/target/site/jacoco-aggregate-all/**
+            **/target/jacoco.exec
+            finder.txt
+      - name: "Sandbox: keep what there is when the build fails"
+        if: failure()
+        uses: actions/upload-artifact@v7
+        with:
+          name: partial-coverage
+          path: |
+            **/target/codecov/jacoco.xml
+            **/target/surefire-reports/*.xml
+            **/target/**/TestSuite.txt
+      - name: Upload test logs
+        if: failure()
+        uses: actions/upload-artifact@v7
+        with:
+          name: unit-tests-log-java-${{ matrix.java }}-spark-${{ matrix.spark }}-${{ matrix.comment }}
+          path: |
+            **/target/unit-tests.log
+            **/kyuubi-spark-sql-engine.log*
+            **/kyuubi-spark-batch-submit.log*
+
